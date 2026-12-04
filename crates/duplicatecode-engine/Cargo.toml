@@ -3,6 +3,7 @@ name = "duplicatecode-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository = "https://github.com/bmsuisse/duplicatecode"
 description = "Static duplicate/similar code detection engine for Python, TypeScript/JavaScript, SQL and C#"
 
 [dependencies]

@@ -4,6 +4,7 @@ name: Release
 # Cargo.toml's [workspace.package] version has no matching `vX.Y.Z` tag yet.
 # A release is just "bump the version in a PR and merge it". Publishes:
 #   - wheels + sdist to PyPI  -> `uv tool install duplicatecode`
+#   - the `duplicatecode-engine` library crate to crates.io
 #   - standalone binaries (+ SHA256SUMS) on the GitHub Release -> install.sh
 on:
   push:
@@ -88,8 +89,43 @@ jobs:
           name: wheels-sdist
           path: dist
 
+  # Publishes the library crate once the wheels built; the tag and GitHub
+  # Release (in `publish`) wait for it, so a failed leg is fixed by re-running.
+  publish-crate:
+    name: Publish engine to crates.io
+    needs: [plan, build, sdist] # crates.io versions are irreversible: only after the wheels built
+    if: needs.plan.outputs.release == 'true' && (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write # crates.io trusted publishing (OIDC) -- no stored token
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # crates.io rejects a re-publish, so a re-run after a later leg failed must skip.
+      - id: exists
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          STATUS=$(curl -s -o /dev/null -w '%{http_code}' -A "bmsuisse-duplicatecode-release" "https://crates.io/api/v1/crates/duplicatecode-engine/$VERSION")
+          case "$STATUS" in
+            200) echo "published=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::unexpected crates.io status $STATUS"; exit 1 ;;
+          esac
+      - if: steps.exists.outputs.published == 'false'
+        run: cargo publish -p duplicatecode-engine --dry-run --locked
+      - if: steps.exists.outputs.published == 'false'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - if: steps.exists.outputs.published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish -p duplicatecode-engine --locked
+
   publish:
-    needs: [plan, build, sdist]
+    needs: [plan, build, sdist, publish-crate]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

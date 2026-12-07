@@ -591,6 +591,10 @@ impl Ctx<'_> {
             (Lang::CSharp, "constructor_declaration") => {
                 Some(("function", "constructor".into(), node))
             }
+            (Lang::Rust, "function_item") => Some(("function", field_name(node)?, node)),
+            // `impl [Trait for] Type { .. }` plays the part of the class; structs, enums and
+            // bodyless trait signatures are declarations, not code
+            (Lang::Rust, "impl_item") => Some(("class", self.rust_impl_type(node)?, node)),
             // const foo = () => ... / const foo = function () {...}; also class fields
             (Lang::TypeScript | Lang::Tsx, "variable_declarator" | "public_field_definition") => {
                 let value = node.child_by_field_name("value")?;
@@ -625,6 +629,218 @@ impl Ctx<'_> {
             }
             _ => None,
         }
+    }
+
+    /// Name of the type an `impl` block is for (`impl<T> Trait for Foo<T>` -> `Foo`).
+    fn rust_impl_type(&self, impl_item: Node) -> Option<String> {
+        let mut ty = impl_item.child_by_field_name("type")?;
+        while let Some(inner) = ty.child_by_field_name("type") {
+            ty = inner; // generic_type / reference_type wrap the named type
+        }
+        Some(self.text(ty))
+    }
+
+    /// Last path segment of the trait an `impl` block implements.
+    fn rust_impl_trait(&self, impl_item: Node) -> Option<String> {
+        let mut t = impl_item.child_by_field_name("trait")?;
+        if t.kind() == "generic_type" {
+            t = t.child_by_field_name("type").unwrap_or(t); // From<Input> -> From
+        }
+        let t = t.child_by_field_name("name").unwrap_or(t); // std::convert::From -> From
+        Some(
+            self.text(t)
+                .split('<')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+        )
+    }
+
+    /// Methods of derive-like trait impls (`Display`, `From`, `Default`, ...) read alike by design.
+    fn is_rust_boilerplate(&self, node: Node) -> bool {
+        const TRAITS: &[&str] = &[
+            "Default",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "PartialOrd",
+            "Ord",
+            "Hash",
+            "Debug",
+            "Display",
+            "From",
+            "Into",
+            "Deref",
+            "DerefMut",
+            "Drop",
+            "AsRef",
+            "Borrow",
+        ];
+        let impl_item = if node.kind() == "impl_item" {
+            Some(node)
+        } else {
+            node.parent()
+                .filter(|p| p.kind() == "declaration_list")
+                .and_then(|p| p.parent())
+                .filter(|p| p.kind() == "impl_item")
+        };
+        impl_item
+            .and_then(|i| self.rust_impl_trait(i))
+            .is_some_and(|t| TRAITS.contains(&t.as_str()))
+    }
+
+    /// Whether an `attribute_item` marks test code: `#[test]`, `#[some::test(..)]` or a `#[cfg(..)]`
+    /// that mentions `test`. Only the attribute path and `cfg` arguments are looked at, never
+    /// string contents (`#[doc = "see #[test]"]`).
+    fn is_rust_test_attr(&self, item: Node) -> bool {
+        let Some(attr) = item.named_child(0).filter(|a| a.kind() == "attribute") else {
+            return false;
+        };
+        let Some(path) = attr.named_child(0) else {
+            return false;
+        };
+        let path = self.text(path).replace(char::is_whitespace, "");
+        if path == "test" || path.ends_with("::test") {
+            return true;
+        }
+        path == "cfg"
+            && attr
+                .child_by_field_name("arguments")
+                .is_some_and(|args| self.cfg_args_imply_test(args))
+    }
+
+    /// Whether the predicate of a `cfg(..)` token tree can only hold in test builds: `test`,
+    /// `all(.., test, ..)` or `any(..)` with every branch such; never `not(..)`.
+    fn cfg_args_imply_test(&self, args: Node) -> bool {
+        self.cfg_args(args).iter().any(|g| self.cfg_implies_test(g))
+    }
+
+    /// The comma-separated predicates inside a token tree's parentheses.
+    fn cfg_args<'t>(&self, tree: Node<'t>) -> Vec<Vec<Node<'t>>> {
+        let mut groups: Vec<Vec<Node>> = vec![Vec::new()];
+        for c in tree.children(&mut tree.walk()) {
+            match c.kind() {
+                "(" | ")" => {}
+                "," => groups.push(Vec::new()),
+                _ => groups.last_mut().expect("never empty").push(c),
+            }
+        }
+        groups.retain(|g| !g.is_empty());
+        groups
+    }
+
+    fn cfg_implies_test(&self, g: &[Node]) -> bool {
+        match (g.first(), g.get(1)) {
+            (Some(n), None) if n.kind() == "identifier" => self.text(*n) == "test",
+            (Some(n), Some(t)) if n.kind() == "identifier" && t.kind() == "token_tree" => {
+                let args = self.cfg_args(*t);
+                match self.text(*n).as_str() {
+                    "all" => args.iter().any(|a| self.cfg_implies_test(a)),
+                    "any" => !args.is_empty() && args.iter().all(|a| self.cfg_implies_test(a)),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// `#[test]` functions and everything in a `#[cfg(test)]` module or impl.
+    fn is_rust_test(&self, node: Node) -> bool {
+        let marks_test = |n: Node| {
+            let mut prev = n.prev_sibling();
+            while let Some(a) = prev.filter(|a| a.kind() == "attribute_item" || is_rust_comment(*a))
+            {
+                if a.kind() == "attribute_item" && self.is_rust_test_attr(a) {
+                    return true;
+                }
+                prev = a.prev_sibling();
+            }
+            false
+        };
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            if matches!(
+                n.kind(),
+                "function_item" | "mod_item" | "impl_item" | "trait_item"
+            ) && marks_test(n)
+            {
+                return true;
+            }
+            // `#![cfg(test)]` at the top of a file or module body
+            let body = match n.kind() {
+                "source_file" => Some(n),
+                "mod_item" => n.child_by_field_name("body"),
+                _ => None,
+            };
+            if body.is_some_and(|b| {
+                b.children(&mut b.walk())
+                    .any(|c| c.kind() == "inner_attribute_item" && self.is_rust_test_attr(c))
+            }) {
+                return true;
+            }
+            cur = n.parent();
+        }
+        false
+    }
+
+    /// The final expression of a Rust function body (`x` in `{ let x = 1; x }`) returns its value.
+    fn is_rust_tail(&self, node: Node) -> bool {
+        self.lang == Lang::Rust
+            && node.is_named()
+            && !is_rust_comment(node)
+            && {
+                let mut next = node.next_sibling();
+                while next.is_some_and(is_rust_comment) {
+                    next = next.and_then(|n| n.next_sibling());
+                }
+                next.is_some_and(|n| n.kind() == "}")
+            }
+            && node.parent().is_some_and(|b| {
+                b.kind() == "block" && b.parent().is_some_and(|f| f.kind() == "function_item")
+            })
+            && !matches!(
+                node.kind(),
+                "expression_statement"
+                    | "let_declaration"
+                    | "empty_statement"
+                    | "if_expression"
+                    | "match_expression"
+                    | "for_expression"
+                    | "while_expression"
+                    | "loop_expression"
+                    | "block"
+                    | "unsafe_block"
+                    | "comment"
+                    | "line_comment"
+                    | "block_comment"
+                    | "function_item"
+                    | "use_declaration"
+                    | "macro_definition"
+                    | "attribute_item"
+            )
+    }
+
+    /// Rust type positions (`x: T`, `-> T`, `as T`) carry no behaviour, like TypeScript annotations.
+    fn is_rust_type_syntax(&self, node: Node) -> bool {
+        matches!(
+            node.kind(),
+            "where_clause" | "lifetime" | "mutable_specifier" | "visibility_modifier"
+        ) || matches!(node.kind(), "attribute_item" | "inner_attribute_item")
+            // the `:` of `let x: T` and the `->` of a return type go with the type
+            || (matches!(node.kind(), ":" | "->")
+                && node
+                    .parent()
+                    .is_some_and(|p| matches!(p.kind(), "let_declaration" | "function_item")))
+            || node.parent().is_some_and(|p| {
+                // patterns like `Some(x)` name their constructor in a `type` field too
+                !matches!(p.kind(), "tuple_struct_pattern" | "struct_pattern")
+                    && ["type", "return_type"].iter().any(|f| {
+                    p.child_by_field_name(f)
+                        .is_some_and(|t| t.id() == node.id())
+                })
+            })
     }
 
     fn emit(&mut self, kind: &str, name: String, node: Node) {
@@ -668,9 +884,13 @@ impl Ctx<'_> {
             *stmts_shape.entry(sh).or_insert(0) += 1;
             shape_seq.push(sh);
         }
-        let boilerplate = is_boilerplate(&name) || (kind == "class" && self.fields_only(node));
-        let is_test =
-            is_test_path(self.file) || name.starts_with("test_") || name.starts_with("Test");
+        let boilerplate = is_boilerplate(&name)
+            || (kind == "class" && self.fields_only(node))
+            || (self.lang == Lang::Rust && self.is_rust_boilerplate(node));
+        let is_test = is_test_path(self.file)
+            || name.starts_with("test_")
+            || name.starts_with("Test")
+            || (self.lang == Lang::Rust && self.is_rust_test(node));
         let name_parts = split_identifier(&name).into_iter().collect();
         self.units.push(Unit {
             file: self.file.to_string(),
@@ -761,6 +981,7 @@ impl Ctx<'_> {
     fn is_ignored(&self, node: Node) -> bool {
         let kind = node.kind();
         TYPE_KINDS.contains(&kind)
+            || (self.lang == Lang::Rust && self.is_rust_type_syntax(node))
             || (self.lang == Lang::Python && kind == "expression_statement" && is_docstring(node))
             || if self.keep_output {
                 is_script_noise(node, self.lang, self.src)
@@ -800,6 +1021,36 @@ impl Ctx<'_> {
                     obj.to_lowercase().as_str(),
                     "console" | "debug" | "trace" | "logger" | "_logger" | "log" | "_log"
                 ) && (method.starts_with("Write") || method.starts_with("Log"))
+            }
+            // println!(..), eprintln!(..), dbg!(..), log::info!(..), tracing::debug!(..); a
+            // brace-delimited `println!{..}` statement has no expression_statement around it
+            "expression_statement" | "macro_invocation" if self.lang == Lang::Rust => {
+                let mac = if node.kind() == "macro_invocation" {
+                    // only a function's returned value (`dbg!(x)` as tail) is not debug output
+                    Some(node).filter(|m| {
+                        m.parent().is_some_and(|p| p.kind() == "block") && !self.is_rust_tail(*m)
+                    })
+                } else {
+                    node.named_child(0)
+                        .filter(|e| e.kind() == "macro_invocation")
+                };
+                let Some(m) = mac.and_then(|e| e.child_by_field_name("macro")) else {
+                    return false;
+                };
+                let m = m.child_by_field_name("name").unwrap_or(m);
+                matches!(
+                    self.text(m).as_str(),
+                    "println"
+                        | "print"
+                        | "eprintln"
+                        | "eprint"
+                        | "dbg"
+                        | "trace"
+                        | "debug"
+                        | "info"
+                        | "warn"
+                        | "error"
+                )
             }
             "expression_statement" => {
                 let Some(e) = node.named_child(0) else {
@@ -843,6 +1094,34 @@ impl Ctx<'_> {
 
     /// `x = expr` immediately followed by `return x`  ==>  the value expression of `return expr`.
     fn temp_return<'t>(&self, a: Node<'t>, b: Node<'t>) -> Option<Node<'t>> {
+        if self.lang == Lang::Rust {
+            // `let r = expr; r` / `let r = expr; return r;`
+            if a.kind() != "let_declaration" {
+                return None;
+            }
+            let (name, value) = (
+                a.child_by_field_name("pattern")?,
+                a.child_by_field_name("value")?,
+            );
+            let ret = if b.kind() == "expression_statement" || b.kind() == "return_expression" {
+                // `return r;` with or without the semicolon
+                let r = if b.kind() == "return_expression" {
+                    b
+                } else {
+                    b.named_child(0)?
+                };
+                (r.kind() == "return_expression" && r.named_child_count() == 1)
+                    .then(|| r.named_child(0))??
+            } else if self.is_rust_tail(b) {
+                b
+            } else {
+                return None;
+            };
+            return (name.kind() == "identifier"
+                && ret.kind() == "identifier"
+                && self.text(name) == self.text(ret))
+            .then_some(value);
+        }
         if self.lang == Lang::CSharp || b.kind() != "return_statement" || b.named_child_count() != 1
         {
             return None;
@@ -898,15 +1177,17 @@ impl Ctx<'_> {
             | "concatenated_string"
             | "verbatim_string_literal"
             | "raw_string_literal"
-            | "interpolated_string_expression" => out.push("STR".into()),
-            "integer" | "float" | "number" | "integer_literal" | "real_literal" => {
-                out.push("NUM".into())
-            }
+            | "interpolated_string_expression"
+            | "char_literal" => out.push("STR".into()),
+            "integer" | "float" | "number" | "integer_literal" | "real_literal"
+            | "float_literal" => out.push("NUM".into()),
             "identifier"
             | "property_identifier"
             | "shorthand_property_identifier"
             | "shorthand_property_identifier_pattern"
             | "type_identifier"
+            | "field_identifier"
+            | "shorthand_field_identifier"
             | "private_property_identifier" => out.push("ID".into()),
             "generic_name" if self.lang == Lang::CSharp => out.push("ID".into()),
             "list_comprehension"
@@ -929,7 +1210,9 @@ impl Ctx<'_> {
                 }
                 out.extend(["return", "ID"].map(String::from));
             }
-            "augmented_assignment" | "augmented_assignment_expression" => {
+            "augmented_assignment"
+            | "augmented_assignment_expression"
+            | "compound_assignment_expr" => {
                 match (
                     node.child_by_field_name("left"),
                     node.child_by_field_name("operator"),
@@ -945,18 +1228,31 @@ impl Ctx<'_> {
                     _ => self.norm_children(node, out, skip_blocks),
                 }
             }
-            "block" | "statement_block" | "module" | "program" | "compilation_unit" => {
+            "block" | "statement_block" | "module" | "program" | "compilation_unit"
+            | "source_file" => {
                 let n = node.child_count();
                 let mut i = 0;
                 while i < n {
                     let Some(c) = node.child(i) else { break };
-                    if let Some(v) = node.child(i + 1).and_then(|next| self.temp_return(c, next)) {
+                    if let Some((j, v)) = next_code(node, i)
+                        .and_then(|(j, next)| Some((j, self.temp_return(c, next)?)))
+                    {
                         out.push("return".into());
                         self.norm_tokens(v, out, skip_blocks);
-                        if self.lang == Lang::CSharp {
+                        if matches!(self.lang, Lang::CSharp | Lang::Rust) {
                             out.push(";".into());
                         }
-                        i += 2;
+                        i = j + 1;
+                        continue;
+                    }
+                    if self.is_rust_tail(c) {
+                        // the tail expression reads like `return expr;`
+                        if c.kind() != "return_expression" {
+                            out.push("return".into());
+                        }
+                        self.norm_tokens(c, out, skip_blocks);
+                        out.push(";".into());
+                        i += 1;
                         continue;
                     }
                     self.norm_tokens(c, out, skip_blocks);
@@ -1127,7 +1423,7 @@ impl Ctx<'_> {
     fn statements(&self, node: Node, out: &mut Vec<Stmt>) {
         let blockish = matches!(
             node.kind(),
-            "block" | "statement_block" | "module" | "program" | "compilation_unit"
+            "block" | "statement_block" | "module" | "program" | "compilation_unit" | "source_file"
         ) || (self.lang == Lang::Sql
             && matches!(node.kind(), "statement" | "select" | "from" | "cte"));
         let n = node.child_count();
@@ -1146,10 +1442,12 @@ impl Ctx<'_> {
                 )
             };
             if blockish && c.is_named() {
-                if let Some(v) = node.child(i + 1).and_then(|next| self.temp_return(c, next)) {
+                if let Some((j, v)) =
+                    next_code(node, i).and_then(|(j, next)| Some((j, self.temp_return(c, next)?)))
+                {
                     let mut tokens = vec!["return".to_string()];
                     self.norm_tokens(v, &mut tokens, true);
-                    if self.lang == Lang::CSharp {
+                    if matches!(self.lang, Lang::CSharp | Lang::Rust) {
                         tokens.push(";".into());
                     }
                     let mut shape = vec!["return_statement".to_string()];
@@ -1159,17 +1457,23 @@ impl Ctx<'_> {
                         tokens,
                         shape,
                     });
-                    if let Some(next) = node.child(i + 1) {
+                    if let Some(next) = node.child(j) {
                         for st in &mut out[first..] {
                             st.lines = span(c, next);
                         }
                     }
-                    i += 2;
+                    i = j + 1;
                     continue;
                 }
                 if !self.comprehension_stmts(c, out) {
                     let mut tokens = Vec::new();
+                    if self.is_rust_tail(c) && c.kind() != "return_expression" {
+                        tokens.push("return".to_string());
+                    }
                     self.norm_tokens(c, &mut tokens, true);
+                    if self.is_rust_tail(c) {
+                        tokens.push(";".into());
+                    }
                     out.push(Stmt {
                         lines: (0, 0),
                         tokens,
@@ -1330,6 +1634,14 @@ impl Ctx<'_> {
             return;
         }
         match kind {
+            "macro_invocation" => {
+                if let Some(m) = node.child_by_field_name("macro") {
+                    let m = m.child_by_field_name("name").unwrap_or(m);
+                    let n = self.text(m).to_lowercase();
+                    f.api.insert(n.clone());
+                    f.callees.insert(n);
+                }
+            }
             "call" | "call_expression" | "invocation_expression" => {
                 if let Some(func) = node.child_by_field_name("function") {
                     if let Some(n) = callee_name(func, self.src) {
@@ -1339,10 +1651,11 @@ impl Ctx<'_> {
                     }
                 }
             }
-            "attribute" | "member_expression" | "member_access_expression" => {
+            "attribute" | "member_expression" | "member_access_expression" | "field_expression" => {
                 let field = match kind {
                     "attribute" => "attribute",
                     "member_access_expression" => "name",
+                    "field_expression" => "field",
                     _ => "property",
                 };
                 if let Some(a) = node.child_by_field_name(field) {
@@ -1354,7 +1667,8 @@ impl Ctx<'_> {
             | "string_literal"
             | "concatenated_string"
             | "verbatim_string_literal"
-            | "raw_string_literal" => {
+            | "raw_string_literal"
+            | "char_literal" => {
                 let t = self.text(node);
                 let t = t.trim_matches(|c| c == '"' || c == '\'' || c == '`');
                 if !t.is_empty() && t.len() <= 24 && !t.contains('{') {
@@ -1362,7 +1676,8 @@ impl Ctx<'_> {
                 }
                 return;
             }
-            "integer" | "float" | "number" | "integer_literal" | "real_literal" => {
+            "integer" | "float" | "number" | "integer_literal" | "real_literal"
+            | "float_literal" => {
                 let t = self.text(node);
                 if !matches!(t.as_str(), "0" | "1" | "2" | "-1") {
                     f.literals.insert(t);
@@ -1395,6 +1710,9 @@ impl Ctx<'_> {
 
 const TYPE_KINDS: &[&str] = &[
     "comment",
+    // Rust comments
+    "line_comment",
+    "block_comment",
     // TypeScript type-level syntax
     "type_annotation",
     "type_parameters",
@@ -1498,6 +1816,8 @@ fn is_test_path(file: &str) -> bool {
     }) || base.ends_with("Tests.cs")
         || base.ends_with("Test.cs")
         || base.ends_with("Spec.cs")
+        || base.ends_with("_test.rs")
+        || base == "tests.rs"
         || base.starts_with("test_")
         || base == "conftest.py"
         || base.ends_with("_test.py")
@@ -1512,6 +1832,17 @@ fn is_docstring(node: Node) -> bool {
     node.named_child_count() == 1 && node.named_child(0).is_some_and(|c| c.kind() == "string")
 }
 
+/// The next child of `node` after index `i` that is not a (Rust) comment, with its index.
+fn next_code(node: Node, i: u32) -> Option<(u32, Node)> {
+    (i + 1..node.child_count())
+        .filter_map(|j| node.child(j).map(|c| (j, c)))
+        .find(|(_, c)| !is_rust_comment(*c))
+}
+
+fn is_rust_comment(n: Node) -> bool {
+    matches!(n.kind(), "line_comment" | "block_comment")
+}
+
 fn callee_name(f: Node, src: &[u8]) -> Option<String> {
     let text = |n: Node| n.utf8_text(src).ok().map(str::to_string);
     match f.kind() {
@@ -1519,6 +1850,12 @@ fn callee_name(f: Node, src: &[u8]) -> Option<String> {
         "attribute" => f.child_by_field_name("attribute").and_then(text),
         "member_access_expression" => f.child_by_field_name("name").and_then(text),
         "member_expression" => f.child_by_field_name("property").and_then(text),
+        // Rust: `foo::bar(..)`, `x.method(..)`, `parse::<T>(..)`
+        "scoped_identifier" => f.child_by_field_name("name").and_then(text),
+        "field_expression" => f.child_by_field_name("field").and_then(text),
+        "generic_function" => f
+            .child_by_field_name("function")
+            .and_then(|g| callee_name(g, src)),
         _ => None,
     }
 }
@@ -1726,6 +2063,210 @@ mod tests {
         let b = extract_units("o.cs", Lang::CSharp, renamed);
         assert_eq!(add.tokens, b[1].tokens);
         assert!(u[2].boilerplate);
+    }
+
+    fn rs_toks(src: &str) -> Vec<String> {
+        extract_units("x.rs", Lang::Rust, src).remove(0).tokens
+    }
+
+    #[test]
+    fn rust_functions_impls_and_traits() {
+        let src = "use std::fmt;\n\
+            pub struct P { x: i32 }\n\
+            pub enum E { A, B }\n\
+            impl P {\n    pub fn total(&self, items: &[i32]) -> i32 {\n        let mut sum = 0;\n        for i in items { sum += i; }\n        sum\n    }\n}\n\
+            impl fmt::Display for P {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"{}\", self.x) }\n}\n\
+            trait T { fn sig(&self); fn dflt(&self) -> i32 { 1 } }\n\
+            mod inner { pub fn nested() -> i32 { 2 } }\n\
+            fn free() {}\n";
+        let u = extract_units("p.rs", Lang::Rust, src);
+        let names: Vec<_> = u
+            .iter()
+            .map(|x| (x.kind.as_str(), x.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("class", "P"),
+                ("method", "total"),
+                ("class", "P"),
+                ("method", "fmt"),
+                ("function", "dflt"),
+                ("function", "nested"),
+                ("function", "free"),
+            ]
+        );
+        // Display impl and its method are derive-like boilerplate, inherent methods are not
+        assert!(!u[0].boilerplate && !u[1].boilerplate);
+        assert!(u[2].boilerplate && u[3].boilerplate);
+    }
+
+    #[test]
+    fn rust_renames_types_and_debug_output_do_not_matter() {
+        let a = "fn total(items: &[i32]) -> i32 {\n    let mut sum: i32 = 0;\n    for item in items {\n        if *item > 0 {\n            sum += item;\n        }\n    }\n    sum\n}\n";
+        let b = "pub fn summe<'a>(values: &'a [u64]) -> u64 {\n    let mut acc = 0;\n    println!(\"start {}\", acc);\n    for v in values {\n        if *v > 0 {\n            acc = acc + v;\n        }\n    }\n    log::info!(\"done\");\n    return acc;\n}\n";
+        assert_eq!(rs_toks(a), rs_toks(b));
+        assert!(extract_units("a.rs", Lang::Rust, b)[0].callees.is_empty());
+        let c = "fn other(items: &[i32]) -> i32 {\n    items.iter().map(|x| x * 2).sum()\n}\n";
+        assert_ne!(rs_toks(a), rs_toks(c));
+    }
+
+    #[test]
+    fn rust_temp_variable_before_tail_reads_like_returning_the_value() {
+        let temp = "fn f(x: i32) -> i32 {\n    let r = helper(x) + 1;\n    r\n}\n";
+        let temp_ret = "fn f(x: i32) -> i32 {\n    let r = helper(x) + 1;\n    return r;\n}\n";
+        let direct = "fn f(x: i32) -> i32 {\n    helper(x) + 1\n}\n";
+        assert_eq!(rs_toks(temp), rs_toks(direct));
+        assert_eq!(rs_toks(temp_ret), rs_toks(direct));
+    }
+
+    #[test]
+    fn rust_review_regressions() {
+        // comments (line/block, also after the tail expression) are ignored
+        let plain = "fn f(x: i32) -> i32 {\n    let y = g(x);\n    y + 1\n}\n";
+        let commented =
+            "fn f(x: i32) -> i32 {\n    // note\n    let y = g(x); /* c */\n    y + 1 // tail\n}\n";
+        assert_eq!(rs_toks(plain), rs_toks(commented));
+        // explicit return without semicolon equals tail expression and `return x;`
+        let tail = "fn f() -> i32 { 42 }\n";
+        assert_eq!(rs_toks(tail), rs_toks("fn f() -> i32 { return 42 }\n"));
+        assert_eq!(rs_toks(tail), rs_toks("fn f() -> i32 { return 42; }\n"));
+        let temp = "fn f() -> i32 { let r = h(); return r }\n";
+        assert_eq!(rs_toks(temp), rs_toks("fn f() -> i32 { h() }\n"));
+        // brace-delimited debug macros are dropped
+        let a = "fn f() {\n    work();\n}\n";
+        let b = "fn f() {\n    println!{\"debug\"}\n    work();\n}\n";
+        assert_eq!(rs_toks(a), rs_toks(b));
+        assert!(extract_units("b.rs", Lang::Rust, b)[0].callees.len() == 1);
+        // qualified generic trait impls are boilerplate
+        let imp = "impl std::convert::From<In> for Out {\n    fn from(i: In) -> Out { Out { v: i.v } }\n}\n";
+        let u = extract_units("c.rs", Lang::Rust, imp);
+        assert!(
+            u.iter().all(|x| x.boilerplate),
+            "{:?}",
+            u.iter().map(|x| &x.name).collect::<Vec<_>>()
+        );
+        // `#[tokio::test(..)]` and attributes separated by comments mark test code
+        let t = "#[tokio::test(flavor = \"current_thread\")]\nasync fn runs() {}\n#[test]\n// why\nfn adds() {}\n";
+        assert!(extract_units("src/lib.rs", Lang::Rust, t)
+            .iter()
+            .all(|x| x.is_test));
+    }
+
+    #[test]
+    fn rust_review2_regressions() {
+        // comments mentioning #[test] do not make code test code; cfg(test) impls do
+        let src = "// #[test] and cfg(test) in a comment\nfn real() {}\n#[cfg(test)]\nimpl Foo {\n    fn helper() {}\n}\n";
+        let flags: Vec<_> = extract_units("src/lib.rs", Lang::Rust, src)
+            .iter()
+            .map(|x| (x.name.clone(), x.is_test))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("real".to_string(), false),
+                ("Foo".into(), true),
+                ("helper".into(), true)
+            ]
+        );
+        // a returned dbg!(..) followed by a comment is still the returned value
+        let with = "fn f() -> i32 { dbg!(calc()) /* note */ }\n";
+        let without = "fn f() -> i32 { dbg!(calc()) }\n";
+        assert_eq!(rs_toks(with), rs_toks(without));
+        // FromStr parsers carry logic and are not boilerplate
+        let imp =
+            "impl FromStr for P {\n    fn from_str(s: &str) -> Self { P { v: s.len() } }\n}\n";
+        assert!(extract_units("p.rs", Lang::Rust, imp)
+            .iter()
+            .all(|x| !x.boilerplate));
+    }
+
+    #[test]
+    fn rust_test_attributes_are_read_structurally() {
+        let src = "#[doc = \"See #[test]\"]\nfn a() {}\n#[ test ]\nfn b() {}\n#[cfg(all(test, unix))]\nfn c() {}\n#[cfg(not(test))]\nfn d() {}\n#[cfg(feature = \"test\")]\nfn e() {}\n";
+        let flags: Vec<_> = extract_units("src/lib.rs", Lang::Rust, src)
+            .iter()
+            .map(|x| (x.name.clone(), x.is_test))
+            .collect();
+        let want = [
+            ("a", false),
+            ("b", true),
+            ("c", true),
+            ("d", false),
+            ("e", false),
+        ];
+        assert_eq!(flags, want.map(|(n, t)| (n.to_string(), t)));
+    }
+
+    #[test]
+    fn rust_review4_regressions() {
+        // cfg predicates are evaluated, not scanned
+        let src = "#[cfg(any(test, feature = \"x\"))]\nfn a() {}\n#[cfg(all(test, not(windows)))]\nfn b() {}\n#[cfg(any(test, all(test, unix)))]\nfn c() {}\n#[cfg(all(unix, not(test)))]\nfn d() {}\n";
+        let flags: Vec<_> = extract_units("src/lib.rs", Lang::Rust, src)
+            .iter()
+            .map(|x| (x.name.clone(), x.is_test))
+            .collect();
+        let want = [("a", false), ("b", true), ("c", true), ("d", false)];
+        assert_eq!(flags, want.map(|(n, t)| (n.to_string(), t)));
+        // inner `#![cfg(test)]` marks a whole file or module
+        let file = "#![cfg(test)]\nfn a() {}\nmod m {\n    fn b() {}\n}\n";
+        assert!(extract_units("src/checks.rs", Lang::Rust, file)
+            .iter()
+            .all(|x| x.is_test));
+        let module = "fn a() {}\nmod m {\n    #![cfg(test)]\n    fn b() {}\n}\n";
+        let flags: Vec<_> = extract_units("src/x.rs", Lang::Rust, module)
+            .iter()
+            .map(|x| (x.name.clone(), x.is_test))
+            .collect();
+        assert_eq!(flags, [("a".to_string(), false), ("b".into(), true)]);
+        // a comment between a temp variable and its return does not block the folding
+        let folded = "fn f() -> i32 { let r = h(); r }\n";
+        let commented = "fn f() -> i32 {\n    let r = h();\n    /* explanation */\n    r\n}\n";
+        assert_eq!(rs_toks(folded), rs_toks(commented));
+        let u = extract_units("f.rs", Lang::Rust, commented);
+        assert_eq!(u[0].frag.len(), 1);
+    }
+
+    #[test]
+    fn rust_review_final_regressions() {
+        let a = "fn f(v: bool) {\n    if v {\n        work();\n    }\n}\n";
+        let b = "fn f(v: bool) {\n    if v {\n        println!(\"x\")\n        ;\n        work();\n    }\n}\n";
+        let c = "fn f(v: bool) {\n    if v {\n        work();\n        println!(\"x\")\n    }\n}\n";
+        assert_eq!(rs_toks(a), rs_toks(b));
+        assert_eq!(rs_toks(a), rs_toks(c));
+        let ok = "fn f(r: R) { match r { Ok(v) => g(v), _ => h() } }\n";
+        assert!(
+            rs_toks(ok).len() > rs_toks("fn f(r: R) { match r { v => g(v), _ => h() } }\n").len()
+        );
+    }
+
+    #[test]
+    fn rust_callees_literals_and_macros() {
+        let src = "fn f(s: &str) -> usize {\n    let n = s.trim().parse::<usize>().unwrap_or(42);\n    let v = vec![1, 2, 3];\n    util::scale(n, v.len(), 'x', 2.5)\n}\n";
+        let u = &extract_units("f.rs", Lang::Rust, src)[0];
+        for c in ["trim", "parse", "unwrap_or", "scale", "len", "vec"] {
+            assert!(u.callees.contains(c), "{c}: {:?}", u.callees);
+        }
+        assert!(
+            u.literals.contains("42") && u.literals.contains("2.5") && u.literals.contains("x")
+        );
+    }
+
+    #[test]
+    fn rust_test_functions_are_flagged() {
+        let src = "fn real() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(1, 1); }\n    fn helper() -> i32 { 2 }\n}\n#[test]\nfn top() {}\n";
+        let u = extract_units("src/lib.rs", Lang::Rust, src);
+        let flags: Vec<_> = u.iter().map(|x| (x.name.as_str(), x.is_test)).collect();
+        assert_eq!(
+            flags,
+            [
+                ("real", false),
+                ("adds", true),
+                ("helper", true),
+                ("top", true)
+            ]
+        );
+        assert!(extract_units("tests/it.rs", Lang::Rust, "fn a() {}\n")[0].is_test);
     }
 
     fn toks(src: &str) -> Vec<String> {

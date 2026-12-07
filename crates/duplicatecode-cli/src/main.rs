@@ -294,7 +294,7 @@ impl Profile {
 #[derive(Parser)]
 #[command(
     version,
-    about = "Detect duplicate/similar code in Python, TypeScript and C#"
+    about = "Detect duplicate/similar code in Python, TypeScript/JavaScript, SQL, C# and Rust"
 )]
 struct Cli {
     #[command(subcommand)]

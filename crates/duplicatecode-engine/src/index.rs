@@ -663,6 +663,8 @@ fn is_generated(path: &std::path::Path) -> bool {
         || p.contains("/generated/")
         || p.contains("/__generated__/")
         || p.ends_with(".d.ts")
+        || p.ends_with(".pb.rs")
+        || p.ends_with(".generated.rs")
 }
 
 pub fn units_from_file(root: &std::path::Path, path: &std::path::Path) -> Vec<Unit> {
@@ -699,6 +701,15 @@ const SKIP_DIRS: &[&str] = &[
     ".worktrees",
 ];
 
+/// Cargo's `src/bin/` holds binary crates' sources, unlike the build-output `bin/` of .NET.
+fn is_cargo_bin_dir(path: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|n| n == "bin")
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == "src")
+}
+
 /// Supported source files below `root`, honouring `.gitignore`/`.ignore`, skipping hidden and
 /// vendored directories, and any `excludes` globs (gitignore syntax, e.g. `**/generated/**`).
 pub fn walk_files(root: &std::path::Path, excludes: &[String]) -> Vec<std::path::PathBuf> {
@@ -708,7 +719,7 @@ pub fn walk_files(root: &std::path::Path, excludes: &[String]) -> Vec<std::path:
             || !e
                 .file_name()
                 .to_str()
-                .is_some_and(|n| SKIP_DIRS.contains(&n))
+                .is_some_and(|n| SKIP_DIRS.contains(&n) && !is_cargo_bin_dir(e.path()))
     });
     if !excludes.is_empty() {
         let mut ob = ignore::overrides::OverrideBuilder::new(root);
@@ -751,6 +762,29 @@ mod tests {
 
     fn units(file: &str, src: &str) -> Vec<Unit> {
         extract_units(file, Lang::Python, src)
+    }
+
+    #[test]
+    fn walk_keeps_cargo_src_bin_but_skips_build_output_bin() {
+        let dir = std::env::temp_dir().join(format!("dc_walk_bin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in ["src/bin/tool.rs", "bin/Debug/x.cs", "src/lib.rs"] {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "fn a() {}\n").unwrap();
+        }
+        let mut files: Vec<_> = walk_files(&dir, &[])
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        files.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(files, ["src/bin/tool.rs", "src/lib.rs"]);
     }
 
     #[test]

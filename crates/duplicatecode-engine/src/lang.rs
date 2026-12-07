@@ -9,6 +9,7 @@ pub enum Lang {
     #[serde(rename = "csharp")]
     CSharp,
     Sql,
+    Rust,
 }
 
 impl Lang {
@@ -20,6 +21,7 @@ impl Lang {
             "tsx" | "jsx" | "js" | "mjs" | "cjs" => Some(Lang::Tsx),
             "cs" => Some(Lang::CSharp),
             "sql" => Some(Lang::Sql),
+            "rs" => Some(Lang::Rust),
             _ => None,
         }
     }
@@ -31,16 +33,18 @@ impl Lang {
             Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
             Lang::Sql => tree_sitter_sequel::LANGUAGE.into(),
+            Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
         }
     }
 
-    /// Python, C# or the TypeScript family; units are only compared within a family.
+    /// Python, C#, Rust, SQL or the TypeScript family; units are only compared within a family.
     pub fn family(self) -> &'static str {
         match self {
             Lang::Python => "python",
             Lang::TypeScript | Lang::Tsx => "typescript",
             Lang::CSharp => "csharp",
             Lang::Sql => "sql",
+            Lang::Rust => "rust",
         }
     }
 }

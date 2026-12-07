@@ -663,6 +663,8 @@ fn is_generated(path: &std::path::Path) -> bool {
         || p.contains("/generated/")
         || p.contains("/__generated__/")
         || p.ends_with(".d.ts")
+        || p.ends_with(".pb.rs")
+        || p.ends_with(".generated.rs")
 }
 
 pub fn units_from_file(root: &std::path::Path, path: &std::path::Path) -> Vec<Unit> {

@@ -1,6 +1,6 @@
 # duplicatecode
 
-Static by default (LLM-free, no network unless `--embed*` is used) detection of duplicate / similar code in Python, TypeScript/JavaScript (TSX/JSX), SQL and C#,
+Static by default (LLM-free, no network unless `--embed*` is used) detection of duplicate / similar code in Python, TypeScript/JavaScript (TSX/JSX), SQL, C# and Rust,
 aimed at catching an LLM re-implementing something that already exists. Input can be a git diff
 checked against existing source.
 

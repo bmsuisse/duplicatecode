@@ -672,8 +672,6 @@ impl Ctx<'_> {
             "Display",
             "From",
             "Into",
-            "TryFrom",
-            "FromStr",
             "Deref",
             "DerefMut",
             "Drop",
@@ -693,22 +691,37 @@ impl Ctx<'_> {
             .is_some_and(|t| TRAITS.contains(&t.as_str()))
     }
 
-    /// `#[test]` functions and everything in a `#[cfg(test)]` module.
+    /// Whether an `attribute_item` marks test code: `#[test]`, `#[some::test(..)]` or a `#[cfg(..)]`
+    /// that mentions `test`. Only the attribute path and `cfg` arguments are looked at, never
+    /// string contents (`#[doc = "see #[test]"]`).
+    fn is_rust_test_attr(&self, item: Node) -> bool {
+        let Some(attr) = item.named_child(0).filter(|a| a.kind() == "attribute") else {
+            return false;
+        };
+        let Some(path) = attr.named_child(0) else {
+            return false;
+        };
+        let path = self.text(path).replace(char::is_whitespace, "");
+        if path == "test" || path.ends_with("::test") {
+            return true;
+        }
+        path == "cfg"
+            && attr.child_by_field_name("arguments").is_some_and(|args| {
+                let idents: Vec<_> = descendants(args)
+                    .filter(|n| n.kind() == "identifier")
+                    .map(|n| self.text(n))
+                    .collect();
+                idents.iter().any(|i| i == "test") && !idents.iter().any(|i| i == "not")
+            })
+    }
+
+    /// `#[test]` functions and everything in a `#[cfg(test)]` module or impl.
     fn is_rust_test(&self, node: Node) -> bool {
         let marks_test = |n: Node| {
             let mut prev = n.prev_sibling();
-            while let Some(a) = prev.filter(|a| {
-                matches!(
-                    a.kind(),
-                    "attribute_item" | "comment" | "line_comment" | "block_comment"
-                )
-            }) {
-                let t = self.text(a);
-                if t.contains("#[test]")
-                    || t.contains("cfg(test)")
-                    || t.contains("::test]")
-                    || t.contains("::test(")
-                {
+            while let Some(a) = prev.filter(|a| a.kind() == "attribute_item" || is_rust_comment(*a))
+            {
+                if a.kind() == "attribute_item" && self.is_rust_test_attr(a) {
                     return true;
                 }
                 prev = a.prev_sibling();
@@ -717,7 +730,11 @@ impl Ctx<'_> {
         };
         let mut cur = Some(node);
         while let Some(n) = cur {
-            if matches!(n.kind(), "function_item" | "mod_item") && marks_test(n) {
+            if matches!(
+                n.kind(),
+                "function_item" | "mod_item" | "impl_item" | "trait_item"
+            ) && marks_test(n)
+            {
                 return true;
             }
             cur = n.parent();
@@ -965,8 +982,12 @@ impl Ctx<'_> {
             "expression_statement" | "macro_invocation" if self.lang == Lang::Rust => {
                 let mac = if node.kind() == "macro_invocation" {
                     Some(node).filter(|m| {
+                        let mut next = m.next_sibling();
+                        while next.is_some_and(is_rust_comment) {
+                            next = next.and_then(|n| n.next_sibling());
+                        }
                         m.parent().is_some_and(|p| p.kind() == "block")
-                            && !m.next_sibling().is_some_and(|n| n.kind() == "}")
+                            && !next.is_some_and(|n| n.kind() == "}")
                     })
                 } else {
                     node.named_child(0)
@@ -2078,6 +2099,51 @@ mod tests {
         assert!(extract_units("src/lib.rs", Lang::Rust, t)
             .iter()
             .all(|x| x.is_test));
+    }
+
+    #[test]
+    fn rust_review2_regressions() {
+        // comments mentioning #[test] do not make code test code; cfg(test) impls do
+        let src = "// #[test] and cfg(test) in a comment\nfn real() {}\n#[cfg(test)]\nimpl Foo {\n    fn helper() {}\n}\n";
+        let flags: Vec<_> = extract_units("src/lib.rs", Lang::Rust, src)
+            .iter()
+            .map(|x| (x.name.clone(), x.is_test))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("real".to_string(), false),
+                ("Foo".into(), true),
+                ("helper".into(), true)
+            ]
+        );
+        // a returned dbg!(..) followed by a comment is still the returned value
+        let with = "fn f() -> i32 { dbg!(calc()) /* note */ }\n";
+        let without = "fn f() -> i32 { dbg!(calc()) }\n";
+        assert_eq!(rs_toks(with), rs_toks(without));
+        // FromStr parsers carry logic and are not boilerplate
+        let imp =
+            "impl FromStr for P {\n    fn from_str(s: &str) -> Self { P { v: s.len() } }\n}\n";
+        assert!(extract_units("p.rs", Lang::Rust, imp)
+            .iter()
+            .all(|x| !x.boilerplate));
+    }
+
+    #[test]
+    fn rust_test_attributes_are_read_structurally() {
+        let src = "#[doc = \"See #[test]\"]\nfn a() {}\n#[ test ]\nfn b() {}\n#[cfg(all(test, unix))]\nfn c() {}\n#[cfg(not(test))]\nfn d() {}\n#[cfg(feature = \"test\")]\nfn e() {}\n";
+        let flags: Vec<_> = extract_units("src/lib.rs", Lang::Rust, src)
+            .iter()
+            .map(|x| (x.name.clone(), x.is_test))
+            .collect();
+        let want = [
+            ("a", false),
+            ("b", true),
+            ("c", true),
+            ("d", false),
+            ("e", false),
+        ];
+        assert_eq!(flags, want.map(|(n, t)| (n.to_string(), t)));
     }
 
     #[test]

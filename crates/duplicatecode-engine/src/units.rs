@@ -834,7 +834,9 @@ impl Ctx<'_> {
                     .parent()
                     .is_some_and(|p| matches!(p.kind(), "let_declaration" | "function_item")))
             || node.parent().is_some_and(|p| {
-                ["type", "return_type"].iter().any(|f| {
+                // patterns like `Some(x)` name their constructor in a `type` field too
+                !matches!(p.kind(), "tuple_struct_pattern" | "struct_pattern")
+                    && ["type", "return_type"].iter().any(|f| {
                     p.child_by_field_name(f)
                         .is_some_and(|t| t.id() == node.id())
                 })
@@ -1024,13 +1026,9 @@ impl Ctx<'_> {
             // brace-delimited `println!{..}` statement has no expression_statement around it
             "expression_statement" | "macro_invocation" if self.lang == Lang::Rust => {
                 let mac = if node.kind() == "macro_invocation" {
+                    // only a function's returned value (`dbg!(x)` as tail) is not debug output
                     Some(node).filter(|m| {
-                        let mut next = m.next_sibling();
-                        while next.is_some_and(is_rust_comment) {
-                            next = next.and_then(|n| n.next_sibling());
-                        }
-                        m.parent().is_some_and(|p| p.kind() == "block")
-                            && !next.is_some_and(|n| n.kind() == "}")
+                        m.parent().is_some_and(|p| p.kind() == "block") && !self.is_rust_tail(*m)
                     })
                 } else {
                     node.named_child(0)
@@ -2227,6 +2225,19 @@ mod tests {
         assert_eq!(rs_toks(folded), rs_toks(commented));
         let u = extract_units("f.rs", Lang::Rust, commented);
         assert_eq!(u[0].frag.len(), 1);
+    }
+
+    #[test]
+    fn rust_review_final_regressions() {
+        let a = "fn f(v: bool) {\n    if v {\n        work();\n    }\n}\n";
+        let b = "fn f(v: bool) {\n    if v {\n        println!(\"x\")\n        ;\n        work();\n    }\n}\n";
+        let c = "fn f(v: bool) {\n    if v {\n        work();\n        println!(\"x\")\n    }\n}\n";
+        assert_eq!(rs_toks(a), rs_toks(b));
+        assert_eq!(rs_toks(a), rs_toks(c));
+        let ok = "fn f(r: R) { match r { Ok(v) => g(v), _ => h() } }\n";
+        assert!(
+            rs_toks(ok).len() > rs_toks("fn f(r: R) { match r { v => g(v), _ => h() } }\n").len()
+        );
     }
 
     #[test]

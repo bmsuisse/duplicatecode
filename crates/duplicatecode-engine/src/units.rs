@@ -642,8 +642,11 @@ impl Ctx<'_> {
 
     /// Last path segment of the trait an `impl` block implements.
     fn rust_impl_trait(&self, impl_item: Node) -> Option<String> {
-        let t = impl_item.child_by_field_name("trait")?;
-        let t = t.child_by_field_name("name").unwrap_or(t);
+        let mut t = impl_item.child_by_field_name("trait")?;
+        if t.kind() == "generic_type" {
+            t = t.child_by_field_name("type").unwrap_or(t); // From<Input> -> From
+        }
+        let t = t.child_by_field_name("name").unwrap_or(t); // std::convert::From -> From
         Some(
             self.text(t)
                 .split('<')
@@ -694,9 +697,18 @@ impl Ctx<'_> {
     fn is_rust_test(&self, node: Node) -> bool {
         let marks_test = |n: Node| {
             let mut prev = n.prev_sibling();
-            while let Some(a) = prev.filter(|a| matches!(a.kind(), "attribute_item" | "comment")) {
+            while let Some(a) = prev.filter(|a| {
+                matches!(
+                    a.kind(),
+                    "attribute_item" | "comment" | "line_comment" | "block_comment"
+                )
+            }) {
                 let t = self.text(a);
-                if t.contains("#[test]") || t.contains("cfg(test)") || t.contains("::test]") {
+                if t.contains("#[test]")
+                    || t.contains("cfg(test)")
+                    || t.contains("::test]")
+                    || t.contains("::test(")
+                {
                     return true;
                 }
                 prev = a.prev_sibling();
@@ -717,7 +729,14 @@ impl Ctx<'_> {
     fn is_rust_tail(&self, node: Node) -> bool {
         self.lang == Lang::Rust
             && node.is_named()
-            && node.next_sibling().is_some_and(|n| n.kind() == "}")
+            && !is_rust_comment(node)
+            && {
+                let mut next = node.next_sibling();
+                while next.is_some_and(is_rust_comment) {
+                    next = next.and_then(|n| n.next_sibling());
+                }
+                next.is_some_and(|n| n.kind() == "}")
+            }
             && node.parent().is_some_and(|b| {
                 b.kind() == "block" && b.parent().is_some_and(|f| f.kind() == "function_item")
             })
@@ -941,13 +960,19 @@ impl Ctx<'_> {
                     "console" | "debug" | "trace" | "logger" | "_logger" | "log" | "_log"
                 ) && (method.starts_with("Write") || method.starts_with("Log"))
             }
-            "expression_statement" if self.lang == Lang::Rust => {
-                // println!(..), eprintln!(..), dbg!(..), log::info!(..), tracing::debug!(..)
-                let Some(m) = node
-                    .named_child(0)
-                    .filter(|e| e.kind() == "macro_invocation")
-                    .and_then(|e| e.child_by_field_name("macro"))
-                else {
+            // println!(..), eprintln!(..), dbg!(..), log::info!(..), tracing::debug!(..); a
+            // brace-delimited `println!{..}` statement has no expression_statement around it
+            "expression_statement" | "macro_invocation" if self.lang == Lang::Rust => {
+                let mac = if node.kind() == "macro_invocation" {
+                    Some(node).filter(|m| {
+                        m.parent().is_some_and(|p| p.kind() == "block")
+                            && !m.next_sibling().is_some_and(|n| n.kind() == "}")
+                    })
+                } else {
+                    node.named_child(0)
+                        .filter(|e| e.kind() == "macro_invocation")
+                };
+                let Some(m) = mac.and_then(|e| e.child_by_field_name("macro")) else {
                     return false;
                 };
                 let m = m.child_by_field_name("name").unwrap_or(m);
@@ -1016,13 +1041,19 @@ impl Ctx<'_> {
                 a.child_by_field_name("pattern")?,
                 a.child_by_field_name("value")?,
             );
-            let ret = if self.is_rust_tail(b) {
+            let ret = if b.kind() == "expression_statement" || b.kind() == "return_expression" {
+                // `return r;` with or without the semicolon
+                let r = if b.kind() == "return_expression" {
+                    b
+                } else {
+                    b.named_child(0)?
+                };
+                (r.kind() == "return_expression" && r.named_child_count() == 1)
+                    .then(|| r.named_child(0))??
+            } else if self.is_rust_tail(b) {
                 b
             } else {
-                b.named_child(0)
-                    .filter(|_| b.kind() == "expression_statement")
-                    .filter(|r| r.kind() == "return_expression" && r.named_child_count() == 1)
-                    .and_then(|r| r.named_child(0))?
+                return None;
             };
             return (name.kind() == "identifier"
                 && ret.kind() == "identifier"
@@ -1152,7 +1183,9 @@ impl Ctx<'_> {
                     }
                     if self.is_rust_tail(c) {
                         // the tail expression reads like `return expr;`
-                        out.push("return".into());
+                        if c.kind() != "return_expression" {
+                            out.push("return".into());
+                        }
                         self.norm_tokens(c, out, skip_blocks);
                         out.push(";".into());
                         i += 1;
@@ -1368,7 +1401,7 @@ impl Ctx<'_> {
                 }
                 if !self.comprehension_stmts(c, out) {
                     let mut tokens = Vec::new();
-                    if self.is_rust_tail(c) {
+                    if self.is_rust_tail(c) && c.kind() != "return_expression" {
                         tokens.push("return".to_string());
                     }
                     self.norm_tokens(c, &mut tokens, true);
@@ -1611,6 +1644,9 @@ impl Ctx<'_> {
 
 const TYPE_KINDS: &[&str] = &[
     "comment",
+    // Rust comments
+    "line_comment",
+    "block_comment",
     // TypeScript type-level syntax
     "type_annotation",
     "type_parameters",
@@ -1728,6 +1764,10 @@ fn is_boilerplate(name: &str) -> bool {
 
 fn is_docstring(node: Node) -> bool {
     node.named_child_count() == 1 && node.named_child(0).is_some_and(|c| c.kind() == "string")
+}
+
+fn is_rust_comment(n: Node) -> bool {
+    matches!(n.kind(), "line_comment" | "block_comment")
 }
 
 fn callee_name(f: Node, src: &[u8]) -> Option<String> {
@@ -2005,6 +2045,39 @@ mod tests {
         let direct = "fn f(x: i32) -> i32 {\n    helper(x) + 1\n}\n";
         assert_eq!(rs_toks(temp), rs_toks(direct));
         assert_eq!(rs_toks(temp_ret), rs_toks(direct));
+    }
+
+    #[test]
+    fn rust_review_regressions() {
+        // comments (line/block, also after the tail expression) are ignored
+        let plain = "fn f(x: i32) -> i32 {\n    let y = g(x);\n    y + 1\n}\n";
+        let commented =
+            "fn f(x: i32) -> i32 {\n    // note\n    let y = g(x); /* c */\n    y + 1 // tail\n}\n";
+        assert_eq!(rs_toks(plain), rs_toks(commented));
+        // explicit return without semicolon equals tail expression and `return x;`
+        let tail = "fn f() -> i32 { 42 }\n";
+        assert_eq!(rs_toks(tail), rs_toks("fn f() -> i32 { return 42 }\n"));
+        assert_eq!(rs_toks(tail), rs_toks("fn f() -> i32 { return 42; }\n"));
+        let temp = "fn f() -> i32 { let r = h(); return r }\n";
+        assert_eq!(rs_toks(temp), rs_toks("fn f() -> i32 { h() }\n"));
+        // brace-delimited debug macros are dropped
+        let a = "fn f() {\n    work();\n}\n";
+        let b = "fn f() {\n    println!{\"debug\"}\n    work();\n}\n";
+        assert_eq!(rs_toks(a), rs_toks(b));
+        assert!(extract_units("b.rs", Lang::Rust, b)[0].callees.len() == 1);
+        // qualified generic trait impls are boilerplate
+        let imp = "impl std::convert::From<In> for Out {\n    fn from(i: In) -> Out { Out { v: i.v } }\n}\n";
+        let u = extract_units("c.rs", Lang::Rust, imp);
+        assert!(
+            u.iter().all(|x| x.boilerplate),
+            "{:?}",
+            u.iter().map(|x| &x.name).collect::<Vec<_>>()
+        );
+        // `#[tokio::test(..)]` and attributes separated by comments mark test code
+        let t = "#[tokio::test(flavor = \"current_thread\")]\nasync fn runs() {}\n#[test]\n// why\nfn adds() {}\n";
+        assert!(extract_units("src/lib.rs", Lang::Rust, t)
+            .iter()
+            .all(|x| x.is_test));
     }
 
     #[test]

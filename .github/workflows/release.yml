@@ -4,7 +4,7 @@ name: Release
 # Cargo.toml's [workspace.package] version has no matching `vX.Y.Z` tag yet.
 # A release is just "bump the version in a PR and merge it". Publishes:
 #   - wheels + sdist to PyPI  -> `uv tool install duplicatecode`
-#   - the `duplicatecode-engine` library crate to crates.io
+#   - the `duplicatecode-engine` library crate to crates.io (best effort, does not block the rest)
 #   - standalone binaries (+ SHA256SUMS) on the GitHub Release -> install.sh
 on:
   push:
@@ -89,13 +89,16 @@ jobs:
           name: wheels-sdist
           path: dist
 
-  # Publishes the library crate once the wheels built; the tag and GitHub
-  # Release (in `publish`) wait for it, so a failed leg is fixed by re-running.
+  # Publishes the library crate once the wheels built. `publish` still runs when this fails
+  # (continue-on-error below); re-run the job to publish the crate later.
   publish-crate:
     name: Publish engine to crates.io
     needs: [plan, build, sdist] # crates.io versions are irreversible: only after the wheels built
     if: needs.plan.outputs.release == 'true' && (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
     runs-on: ubuntu-latest
+    # Optional leg: PyPI, the tag and the GitHub Release must not wait on crates.io (e.g. trusted
+    # publishing not configured yet). A failure shows as a red job; re-run it once fixed.
+    continue-on-error: true
     environment: crates-io
     permissions:
       contents: read

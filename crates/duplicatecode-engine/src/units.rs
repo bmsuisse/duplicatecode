@@ -706,13 +706,44 @@ impl Ctx<'_> {
             return true;
         }
         path == "cfg"
-            && attr.child_by_field_name("arguments").is_some_and(|args| {
-                let idents: Vec<_> = descendants(args)
-                    .filter(|n| n.kind() == "identifier")
-                    .map(|n| self.text(n))
-                    .collect();
-                idents.iter().any(|i| i == "test") && !idents.iter().any(|i| i == "not")
-            })
+            && attr
+                .child_by_field_name("arguments")
+                .is_some_and(|args| self.cfg_args_imply_test(args))
+    }
+
+    /// Whether the predicate of a `cfg(..)` token tree can only hold in test builds: `test`,
+    /// `all(.., test, ..)` or `any(..)` with every branch such; never `not(..)`.
+    fn cfg_args_imply_test(&self, args: Node) -> bool {
+        self.cfg_args(args).iter().any(|g| self.cfg_implies_test(g))
+    }
+
+    /// The comma-separated predicates inside a token tree's parentheses.
+    fn cfg_args<'t>(&self, tree: Node<'t>) -> Vec<Vec<Node<'t>>> {
+        let mut groups: Vec<Vec<Node>> = vec![Vec::new()];
+        for c in tree.children(&mut tree.walk()) {
+            match c.kind() {
+                "(" | ")" => {}
+                "," => groups.push(Vec::new()),
+                _ => groups.last_mut().expect("never empty").push(c),
+            }
+        }
+        groups.retain(|g| !g.is_empty());
+        groups
+    }
+
+    fn cfg_implies_test(&self, g: &[Node]) -> bool {
+        match (g.first(), g.get(1)) {
+            (Some(n), None) if n.kind() == "identifier" => self.text(*n) == "test",
+            (Some(n), Some(t)) if n.kind() == "identifier" && t.kind() == "token_tree" => {
+                let args = self.cfg_args(*t);
+                match self.text(*n).as_str() {
+                    "all" => args.iter().any(|a| self.cfg_implies_test(a)),
+                    "any" => !args.is_empty() && args.iter().all(|a| self.cfg_implies_test(a)),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     /// `#[test]` functions and everything in a `#[cfg(test)]` module or impl.
@@ -735,6 +766,18 @@ impl Ctx<'_> {
                 "function_item" | "mod_item" | "impl_item" | "trait_item"
             ) && marks_test(n)
             {
+                return true;
+            }
+            // `#![cfg(test)]` at the top of a file or module body
+            let body = match n.kind() {
+                "source_file" => Some(n),
+                "mod_item" => n.child_by_field_name("body"),
+                _ => None,
+            };
+            if body.is_some_and(|b| {
+                b.children(&mut b.walk())
+                    .any(|c| c.kind() == "inner_attribute_item" && self.is_rust_test_attr(c))
+            }) {
                 return true;
             }
             cur = n.parent();
@@ -1193,13 +1236,15 @@ impl Ctx<'_> {
                 let mut i = 0;
                 while i < n {
                     let Some(c) = node.child(i) else { break };
-                    if let Some(v) = node.child(i + 1).and_then(|next| self.temp_return(c, next)) {
+                    if let Some((j, v)) = next_code(node, i)
+                        .and_then(|(j, next)| Some((j, self.temp_return(c, next)?)))
+                    {
                         out.push("return".into());
                         self.norm_tokens(v, out, skip_blocks);
                         if matches!(self.lang, Lang::CSharp | Lang::Rust) {
                             out.push(";".into());
                         }
-                        i += 2;
+                        i = j + 1;
                         continue;
                     }
                     if self.is_rust_tail(c) {
@@ -1399,7 +1444,9 @@ impl Ctx<'_> {
                 )
             };
             if blockish && c.is_named() {
-                if let Some(v) = node.child(i + 1).and_then(|next| self.temp_return(c, next)) {
+                if let Some((j, v)) =
+                    next_code(node, i).and_then(|(j, next)| Some((j, self.temp_return(c, next)?)))
+                {
                     let mut tokens = vec!["return".to_string()];
                     self.norm_tokens(v, &mut tokens, true);
                     if matches!(self.lang, Lang::CSharp | Lang::Rust) {
@@ -1412,12 +1459,12 @@ impl Ctx<'_> {
                         tokens,
                         shape,
                     });
-                    if let Some(next) = node.child(i + 1) {
+                    if let Some(next) = node.child(j) {
                         for st in &mut out[first..] {
                             st.lines = span(c, next);
                         }
                     }
-                    i += 2;
+                    i = j + 1;
                     continue;
                 }
                 if !self.comprehension_stmts(c, out) {
@@ -1787,6 +1834,13 @@ fn is_docstring(node: Node) -> bool {
     node.named_child_count() == 1 && node.named_child(0).is_some_and(|c| c.kind() == "string")
 }
 
+/// The next child of `node` after index `i` that is not a (Rust) comment, with its index.
+fn next_code(node: Node, i: u32) -> Option<(u32, Node)> {
+    (i + 1..node.child_count())
+        .filter_map(|j| node.child(j).map(|c| (j, c)))
+        .find(|(_, c)| !is_rust_comment(*c))
+}
+
 fn is_rust_comment(n: Node) -> bool {
     matches!(n.kind(), "line_comment" | "block_comment")
 }
@@ -2144,6 +2198,35 @@ mod tests {
             ("e", false),
         ];
         assert_eq!(flags, want.map(|(n, t)| (n.to_string(), t)));
+    }
+
+    #[test]
+    fn rust_review4_regressions() {
+        // cfg predicates are evaluated, not scanned
+        let src = "#[cfg(any(test, feature = \"x\"))]\nfn a() {}\n#[cfg(all(test, not(windows)))]\nfn b() {}\n#[cfg(any(test, all(test, unix)))]\nfn c() {}\n#[cfg(all(unix, not(test)))]\nfn d() {}\n";
+        let flags: Vec<_> = extract_units("src/lib.rs", Lang::Rust, src)
+            .iter()
+            .map(|x| (x.name.clone(), x.is_test))
+            .collect();
+        let want = [("a", false), ("b", true), ("c", true), ("d", false)];
+        assert_eq!(flags, want.map(|(n, t)| (n.to_string(), t)));
+        // inner `#![cfg(test)]` marks a whole file or module
+        let file = "#![cfg(test)]\nfn a() {}\nmod m {\n    fn b() {}\n}\n";
+        assert!(extract_units("src/checks.rs", Lang::Rust, file)
+            .iter()
+            .all(|x| x.is_test));
+        let module = "fn a() {}\nmod m {\n    #![cfg(test)]\n    fn b() {}\n}\n";
+        let flags: Vec<_> = extract_units("src/x.rs", Lang::Rust, module)
+            .iter()
+            .map(|x| (x.name.clone(), x.is_test))
+            .collect();
+        assert_eq!(flags, [("a".to_string(), false), ("b".into(), true)]);
+        // a comment between a temp variable and its return does not block the folding
+        let folded = "fn f() -> i32 { let r = h(); r }\n";
+        let commented = "fn f() -> i32 {\n    let r = h();\n    /* explanation */\n    r\n}\n";
+        assert_eq!(rs_toks(folded), rs_toks(commented));
+        let u = extract_units("f.rs", Lang::Rust, commented);
+        assert_eq!(u[0].frag.len(), 1);
     }
 
     #[test]
